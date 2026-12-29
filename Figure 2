@@ -1,0 +1,671 @@
+rm(list=ls(all=TRUE))
+
+library(dplyr)
+library(tibble)
+library(tidyr)
+library(purrr)
+
+# ############ filter data #############
+load(".../reorg_7-17.RData")
+
+remove_rain_days <- function(df, n_remove_days) {
+  # Calculate daily precipitation
+  df <- df %>%
+    mutate(
+      pre_daily = pre_daytime_sum + pre_night_sum
+    ) %>%
+    relocate(pre_daily, .after = pre_night_sum)
+  
+  rain_days <- df %>%
+    filter(pre_daily > 0, !is.na(pre_daily)) %>%
+    select(site, Date)
+
+  
+  remove_days <- rain_days %>%
+    mutate(Date_end = Date + n_remove_days) %>%
+    split(seq_len(nrow(.))) %>%
+    map_dfr(\(row) {
+      data.frame(
+        site = row$site,
+        Date = seq(row$Date, row$Date_end, by = "day")
+      )
+    }) %>%
+    distinct() 
+  
+  mydt_filtered <- df %>%
+    anti_join(remove_days, by = c("site", "Date"))%>%
+    filter(!is.na(pre_daily))
+  
+  return(mydt_filtered)
+}
+
+process_one_dt <- function(df, window_hours,
+                           n_remove_days) {
+  
+  # ---------------- basic filtering ----------------
+  mydt <- df %>%
+    filter(site != "LAJA") %>%
+    filter(!IGBP %in% c("CRO", "WET", "CVM", "SAV")) %>%
+    filter(conti_dew_dur != 0.5)
+  
+  # ---------------- obtain time-window length and unit conversion ----------------
+  # W m-2 -> mm per corresponding time window
+  coef_time <- window_hours * 3600 / 2.45e6
+  
+  mydt <- mydt %>%
+    mutate(
+      ET   = ET   * coef_time,
+      Trap = Trap * coef_time,
+      Evap = Evap * coef_time
+    )
+
+  
+  # ---------------- remove rain days ----------------
+  mydt_rain_f <- remove_rain_days(
+    mydt,
+    n_remove_days = n_remove_days
+  ) %>%
+    select(
+      -pre_daytime_sum,
+      -pre_night_sum,
+      -pre_daily
+    )
+  
+  # ---------------- remove invalid dew data ----------------
+  mydt_dew_f <- mydt_rain_f %>%
+    filter(
+      n_dew_event_empty <= 24 - my_dew_st_hr + my_dew_ed_hr
+    ) %>%
+    select(
+      -n_dew_event_empty,
+      -n_dew
+    )
+  
+  return(mydt_dew_f)
+}
+
+all_time_windows <- all_time_windows %>%
+  mutate(
+    window_hours = end - start
+  )
+
+all_dt_filtered <- process_one_dt(
+                   reorg_dt_07_17[["all_dt"]],
+                   all_time_windows$window_hours,
+                   2)
+
+all_dt_filtered <- all_dt_filtered %>%
+  left_join(
+    meta_info %>% select(Site_name, Veg),
+    by = c("site" = "Site_name")
+  ) %>%
+  relocate(Veg, .after = 12)
+
+# ############ adjacent day ##############
+adjacent_dew_days <- function(mydt) {  
+  mydt_clean <- mydt %>%
+    group_by(site, Date) %>%
+    filter(
+      !any(
+        is.na(Trap) |
+          is.na(Evap) |
+          is.na(ET)
+      )
+    ) %>%
+    ungroup()
+  
+  adj_dew_dates <- mydt_clean %>%
+    group_by(site) %>%
+    mutate(
+      Prev_Date = lag(Date),
+      Prev_DewType = lag(DewType),
+      is_adjacent = as.numeric(Date - Prev_Date) == 1
+    ) %>%
+    filter(
+      DewType == "dew",
+      Prev_DewType != "dew",
+      is_adjacent
+    ) %>%
+    select(site, Date, Prev_Date) %>%
+    ungroup()
+  
+  # obtain dew day + previous day
+  reorg_dt_adj <- mydt_clean %>%
+    inner_join(
+      adj_dew_dates %>%
+        pivot_longer(
+          cols = c(Date, Prev_Date),
+          values_to = "Date"
+        ) %>%
+        select(site, Date) %>%
+        distinct(),
+      by = c("site", "Date")
+    ) %>%
+    arrange(site, Date)
+  
+  return(reorg_dt_adj)
+}
+
+adj_dew_reorg_dt <- adjacent_dew_days(all_dt_filtered) 
+
+# ############ Figure 2: plot aggregated result ###########
+library(ggplot2)
+library(ggpubr)
+library(cowplot)
+
+
+plot_agg_adj <- function(mydf, my_vars = c("Trap", "Evap", "ET"),
+                         my_cb_palette = c("#E69F00", "#009E73", "#56B4E9"),
+                         my_mean_palette = c("#C58A00", "#007F5F", "#2686B8"),
+                         plt_diff_min = NULL,
+                         plt_diff_max = NULL){
+  # ---------- Colors ----------
+  stopifnot(
+    length(my_vars) == length(my_cb_palette),
+    length(my_vars) == length(my_mean_palette)
+  )
+  
+  cb_cols <- setNames(my_cb_palette, my_vars)
+  mean_cols <- setNames(my_mean_palette, my_vars)
+  
+  # ---------- Reorganize data ----------
+  info_vars <- setdiff(names(mydf)[1:15], "site")
+  
+  agg_result <- mydf %>%
+    arrange(site, Date) %>%
+    group_by(site) %>%
+    mutate(pair_id = ceiling(row_number() / 2)) %>%
+    group_by(site, pair_id) %>%
+    summarise(
+      across(
+        all_of(my_vars),
+        list(
+          diff = ~ .x[DewType == "dew"][1] -
+            .x[DewType == "nodew"][1],
+          
+          ratio = ~ (
+            .x[DewType == "dew"][1] -
+              .x[DewType == "nodew"][1]
+          ) / .x[DewType == "nodew"][1] * 100
+        ),
+        .names = "{.col}_{.fn}"
+      ),
+      
+      across(
+        all_of(info_vars),
+        ~ .x[DewType == "dew"][1]
+      ),
+      
+      .groups = "drop"
+    ) %>%
+    select(-pair_id)
+  
+  n_site <- agg_result %>%
+    distinct(site) %>%
+    nrow()
+  
+  # ---------- Long format: difference ----------
+  long_diff <- agg_result %>%
+    select(site, all_of(info_vars), ends_with("_diff")) %>%
+    pivot_longer(
+      cols = ends_with("_diff"),
+      names_to = "variable",
+      values_to = "value"
+    ) %>%
+    mutate(
+      variable = sub("_diff$", "", variable),
+      variable = factor(variable, levels = my_vars)
+    ) %>%
+    filter(is.finite(value))
+  
+  # ---------- Long format: ratio ----------
+  long_ratio <- agg_result %>%
+    select(site, all_of(info_vars), ends_with("_ratio")) %>%
+    pivot_longer(
+      cols = ends_with("_ratio"),
+      names_to = "variable",
+      values_to = "value"
+    ) %>%
+    mutate(
+      variable = sub("_ratio$", "", variable),
+      variable = factor(variable, levels = my_vars)
+    ) %>%
+    filter(is.finite(value))
+  
+  # ---------- Statistics: difference ----------
+  stat_diff <- long_diff %>%
+    group_by(variable) %>%
+    summarise(
+      n = n(),
+      
+      diff_mean = mean(value),
+      diff_median = median(value),
+      
+      sd_diff = sd(value),
+      se_diff = sd_diff / sqrt(n),
+      
+      ci_low = diff_mean -
+        qt(0.975, df = n - 1) * se_diff,
+      
+      ci_high = diff_mean +
+        qt(0.975, df = n - 1) * se_diff,
+      
+      p_value = if (n >= 2) {
+        wilcox.test(
+          value,
+          mu = 0,
+          exact = FALSE
+        )$p.value
+      } else {
+        NA_real_
+      },
+      
+      .groups = "drop"
+    ) %>%
+    mutate(
+      stars = case_when(
+        is.na(p_value)  ~ "",
+        p_value < 0.001 ~ "***",
+        p_value < 0.01  ~ "**",
+        p_value < 0.05  ~ "*",
+        p_value < 0.1   ~ ".",
+        TRUE            ~ ""
+      ),
+      variable = factor(variable, levels = my_vars)
+    )
+  
+  n_sample_diff <- stat_diff$n[1]
+  
+  # ---------- Significance position: difference ----------
+  diff_range <- range(long_diff$value, na.rm = TRUE)
+  
+  diff_min <- if (is.null(plt_diff_min)) {
+    diff_range[1]
+  } else {
+    plt_diff_min
+  }
+  
+  diff_max <- if (is.null(plt_diff_max)) {
+    diff_range[2]
+  } else {
+    plt_diff_max
+  }
+  
+  diff_span <- diff_max - diff_min
+  
+  y_pos_diff <- diff_max - 0.06 * diff_span
+  
+  # ---------- Plot: difference ----------
+  pp_diff <- ggplot(
+    long_diff,
+    aes(
+      x = variable,
+      y = value,
+      fill = variable
+    )
+  ) +
+    
+    # Violin
+    geom_violin(
+      width = 1,
+      alpha = 0.5,
+      color = NA,
+      trim = TRUE
+    ) +
+    
+    # Boxplot with horizontal whisker caps
+    stat_boxplot(
+      geom = "errorbar",
+      width = 0.18,
+      linewidth = 0.5,
+      color = "black"
+    ) +
+    
+    geom_boxplot(
+      width = 0.2,
+      fill = "white",
+      color = "grey25",
+      linewidth = 0.6,
+      outlier.shape = NA
+    ) +
+    
+    geom_point(
+      data = stat_diff,
+      aes(
+        x = variable,
+        y = diff_mean,
+        color = variable
+      ),
+      shape = 16,     
+      size = 3.5,
+      inherit.aes = FALSE
+    ) +
+    
+    # Zero reference
+    geom_hline(
+      yintercept = 0,
+      linetype = "dashed",
+      color = "grey70",
+      linewidth = 0.5
+    ) +
+    
+    # Mean labels
+    geom_text(
+      data = stat_diff,
+      aes(
+        x = variable,
+        y = diff_mean,
+        label = sprintf(
+          "Mean = %.3f",
+          diff_mean
+        )
+      ),
+      inherit.aes = FALSE,
+      size = 4,
+      vjust = 2,
+      color = "black"
+    ) +
+    
+    # Significance
+    geom_text(
+      data = stat_diff,
+      aes(
+        x = variable,
+        y = y_pos_diff,
+        label = stars
+      ),
+      inherit.aes = FALSE,
+      size = 6,
+      color = "black"
+    ) +
+    
+    scale_fill_manual(values = cb_cols) +
+    scale_color_manual(values = mean_cols) +
+    
+    coord_flip(
+      ylim = c(
+        if (is.null(plt_diff_min)) NA_real_ else plt_diff_min,
+        if (is.null(plt_diff_max)) NA_real_ else plt_diff_max
+      ),
+      clip = "on"
+    ) +
+    
+    labs(
+      title = paste0(
+        "Differences: ",
+        n_site,
+        " sites | N = ",
+        n_sample_diff
+      ),
+      x = "",
+      y = expression(
+        Delta~"Water Flux"~"(mm d"^{-1}*")"
+      )
+    ) +
+    
+    theme_minimal() +
+    
+    theme(
+      legend.position = "none",
+      
+      panel.border = element_rect(
+        colour = "black",
+        fill = NA,
+        linewidth = 1
+      ),
+      
+      panel.grid = element_blank(),
+      
+      axis.text.x = element_text(size = 12, color = "black"),
+      axis.text.y = element_text(size = 12, color = "black"),
+      
+      axis.title.x = element_text(size = 14),
+      axis.title.y = element_text(size = 14),
+      
+      axis.ticks.y = element_line(
+        color = "black", linewidth = 1
+      ),
+      
+      axis.ticks.x = element_line(
+        color = "black", linewidth = 1
+      ),
+      
+      axis.ticks.length = grid::unit(0.15, "cm")
+    )
+  
+  # ---------- Ratio filtering ----------
+  long_ratio_filtered <- long_ratio %>%
+    group_by(variable) %>%
+    filter(
+      value >= quantile(value, 0.05, na.rm = TRUE),
+      value <= quantile(value, 0.95, na.rm = TRUE)
+    ) %>%
+    ungroup()
+  
+  # ---------- Statistics: ratio ----------
+  stat_ratio <- long_ratio_filtered %>%
+    group_by(variable) %>%
+    summarise(
+      n = n(),
+      
+      ratio_mean = mean(value),
+      ratio_median = median(value),
+      
+      sd_ratio = sd(value),
+      se_ratio = sd_ratio / sqrt(n),
+      
+      ci_low = ratio_mean -
+        qt(0.975, df = n - 1) * se_ratio,
+      
+      ci_high = ratio_mean +
+        qt(0.975, df = n - 1) * se_ratio,
+      
+      p_value = if (n >= 2) {
+        wilcox.test(
+          value,
+          mu = 0,
+          exact = FALSE
+        )$p.value
+      } else {
+        NA_real_
+      },
+      
+      .groups = "drop"
+    ) %>%
+    mutate(
+      stars = case_when(
+        is.na(p_value)  ~ "",
+        p_value < 0.001 ~ "***",
+        p_value < 0.01  ~ "**",
+        p_value < 0.05  ~ "*",
+        p_value < 0.1   ~ ".",
+        TRUE            ~ ""
+      ),
+      variable = factor(variable, levels = my_vars)
+    )
+  
+  n_sample_ratio <- stat_ratio$n[1]
+  
+  ratio_range <- range(
+    long_ratio_filtered$value,
+    na.rm = TRUE
+  )
+  
+  ratio_span <- diff(ratio_range)
+  
+  y_pos_ratio <- max(long_ratio_filtered$value, na.rm = TRUE) +
+    0.06 * ratio_span
+  
+  # ---------- Plot: ratio ----------
+  pp_ratio <- ggplot(
+    long_ratio_filtered,
+    aes(
+      x = variable,
+      y = value,
+      fill = variable
+    )
+  ) +
+  
+    geom_violin(
+      width = 1,
+      alpha = 0.5,
+      color = NA,
+      trim = TRUE
+    ) +
+    
+    stat_boxplot(
+      geom = "errorbar",
+      width = 0.18,
+      linewidth = 0.5,
+      color = "black"
+    ) +
+    
+    geom_boxplot(
+      width = 0.2,
+      fill = "white",
+      color = "grey25",
+      linewidth = 0.6,
+      outlier.shape = NA
+    ) +
+    
+    geom_point(
+      data = stat_ratio,
+      aes(
+        x = variable,
+        y = ratio_mean,
+        color = variable
+      ),
+      shape = 16,
+      size = 3.5,
+      inherit.aes = FALSE
+    ) +
+    
+    # Zero reference
+    geom_hline(
+      yintercept = 0,
+      linetype = "dashed",
+      color = "grey70",
+      linewidth = 0.5
+    ) +
+    
+    geom_text(
+      data = stat_ratio,
+      aes(
+        x = variable,
+        y = ratio_mean,
+        label = sprintf(
+          "Mean = %.2f%%",
+          ratio_mean
+        )
+      ),
+      inherit.aes = FALSE,
+      size = 4,
+      vjust = 2,
+      color = "black"
+    ) +
+    
+    geom_text(
+      data = stat_ratio,
+      aes(
+        x = variable,
+        y = y_pos_ratio,
+        label = stars
+      ),
+      inherit.aes = FALSE,
+      size = 6,
+      color = "black"
+    ) +
+    
+    scale_fill_manual(values = cb_cols) +
+    scale_color_manual(values = mean_cols) +
+    
+    coord_flip(clip = "off") +
+    
+    labs(
+      title = paste0(
+        "Ratio: ",
+        n_site,
+        " sites | N = ",
+        n_sample_ratio
+      ),
+      x = "",
+      y = "Relative change (%)"
+    ) +
+    
+    theme_minimal() +
+    
+    theme(
+      legend.position = "none",
+      
+      panel.border = element_rect(
+        colour = "black",
+        fill = NA,
+        linewidth = 1
+      ),
+      
+      panel.grid = element_blank(),
+      
+      axis.text.x = element_text(size = 12, color = "black"),
+      axis.text.y = element_text(size = 12, color = "black"),
+      
+      axis.title.x = element_text(size = 14),
+      axis.title.y = element_text(size = 14),
+      
+      axis.ticks.y = element_line(
+        color = "black",
+        linewidth = 1
+      ),
+      
+      axis.ticks.x = element_line(
+        color = "black",
+        linewidth = 1
+      ),
+      
+      axis.ticks.length = grid::unit(0.15, "cm")
+    )
+  
+  # ---------- Output ----------
+  return(list(
+    pp_diff = pp_diff,
+    pp_ratio = pp_ratio,
+    stat_diff = stat_diff,
+    stat_ratio = stat_ratio,
+    agg_result = agg_result
+  ))
+}
+
+adj_plt <- plot_agg_adj(adj_dew_reorg_dt,
+                        my_vars = c( "Trap", "Evap","ET"),
+                        my_cb_palette = c("#E69F00", "#009E73", "#56B4E9"),
+                        my_mean_palette = c("#C58A00", "#007F5F", "#2686B8"),
+                        plt_diff_min = -1.5,
+                        plt_diff_max = 2)
+
+
+p_combined <- plot_grid(
+  adj_plt$pp_diff, adj_plt$pp_ratio,
+  ncol = 2,
+  labels = "auto",
+  align = "hv"
+)
+p_combined
+
+save_path <- ".../agg/"
+save_plot(paste0(save_path, "agg_adj_", 
+                 all_time_windows$time_range, 
+                 ".jpg", sep=""),
+          p_combined,
+          base_height = 4,
+          base_width  = 10)
+
+write.csv(
+  adj_plt[["stat_diff"]],
+  file = paste0(save_path, "stat_diff_07_17.csv"),
+  row.names = FALSE
+)
+
+write.csv(
+  adj_plt[["stat_ratio"]],
+  file = paste0(save_path, "stat_ratio_07_17.csv"),
+  row.names = FALSE
+)
