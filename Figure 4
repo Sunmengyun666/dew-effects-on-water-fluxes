@@ -1,0 +1,769 @@
+rm(list=ls(all=TRUE))
+
+library(xgboost)
+library(dplyr)
+
+# read dt
+mainDir <-".../_XGB/mydt/"
+mainDir1 <- ".../_XGB/result/"
+
+
+setwd(mainDir)
+filenames<-dir(mainDir,'^adj_7-17_.*.csv')
+filepath<-sapply(filenames,function(x){
+  paste(mainDir,x,sep='')
+})
+
+
+xgb_model <- function(i=1, n_runs = 100,
+    max_depth = 3, learning_rate = 0.01
+) {
+  
+  # ---------------- Read data ----------------
+  df <- read.csv(filepath[i])
+  
+  savename <- tools::file_path_sans_ext(filenames[i])
+  my_var <- sub("^.*_", "", savename)
+  
+  print(my_var)
+  
+  # ---------------- Organize data ----------------
+  predictor_names <- c(
+    "conti_dew_dur", #"LAI",
+    "Ta", "Rn", "VPD",
+    "WS", "SWC"
+  )
+  
+  dewdf <- df %>%
+    select(all_of(c(my_var, predictor_names))) %>%
+    filter(!is.na(.data[[my_var]]))
+  
+  response_name <- my_var
+  
+  # ---------------- Containers ----------------
+  mycontri <- data.frame(
+    row.names = predictor_names
+  )
+  
+  n.plots <- length(predictor_names)
+  
+  pred1 <- vector("list", n.plots)
+  p1 <- vector("list", n.plots)
+  
+  names(pred1) <- predictor_names
+  names(p1) <- predictor_names
+  
+  model_perf <- NULL
+  
+  n_samples <- nrow(dewdf)
+  train_ratio <- 0.7
+  
+
+  # Repeated 70/30 train-test split
+  for (t in seq_len(n_runs)) {
+    
+    cat(
+      "\n================ Run",
+      t, "of", n_runs,
+      "================\n"
+    )
+    
+    # ---------------- Train/test split ----------------
+    train_idx <- sample(
+      seq_len(n_samples),
+      size = floor(train_ratio * n_samples),
+      replace = FALSE
+    )
+    
+    train_df <- dewdf[train_idx, ]
+    test_df <- dewdf[-train_idx, ]
+    
+    # ---------------- Matrices ----------------
+    x_train <- as.matrix(
+      train_df[, predictor_names, drop = FALSE]
+    )
+    
+    x_test <- as.matrix(
+      test_df[, predictor_names, drop = FALSE]
+    )
+    
+    y_train <- train_df[[response_name]]
+    y_test <- test_df[[response_name]]
+    
+    dtrain <- xgb.DMatrix(
+      data = x_train,
+      label = y_train
+    )
+    
+    dtest <- xgb.DMatrix(
+      data = x_test,
+      label = y_test
+    )
+    
+    # ---------------- XGB parameters ----------------
+    # XGB parameters
+    params <- list(
+      objective = "reg:squarederror",
+      eval_metric = "rmse",
+      max_depth = max_depth,
+      eta = learning_rate,
+      subsample = 0.5,
+      colsample_bytree = 1,
+      min_child_weight = 1,
+      nthread = 4
+    )
+    
+    # 5-fold CV to determine best number of trees
+    cv_model <- xgb.cv(
+      params = params,
+      data = dtrain,
+      nrounds = 10000,
+      nfold = 5,
+      early_stopping_rounds = 100,
+      verbose = 0
+    )
+    
+    best_trees <- cv_model$best_iteration
+    
+    # CV performance
+    cv_rmse <- cv_model$evaluation_log$test_rmse_mean[best_trees]
+    cv_rmse_sd <- cv_model$evaluation_log$test_rmse_std[best_trees]
+    
+    # Fit final XGB model
+    xgb.result <- xgb.train(
+      params = params,
+      data = dtrain,
+      nrounds = best_trees,
+      verbose = 0
+    )
+    
+    # Variable importance
+    importance <- xgb.importance(
+      feature_names = predictor_names,
+      model = xgb.result
+    )
+    
+    # Use Gain, scaled to percentage
+    rc_vec <- setNames(
+      importance$Gain * 100,
+      importance$Feature
+    )
+    
+    # Predictors not used in splits receive zero importance
+    rc_all <- setNames(
+      rep(0, length(predictor_names)),
+      predictor_names
+    )
+    
+    rc_all[names(rc_vec)] <- rc_vec
+    
+    mycontri[[paste0("boot_", t)]] <-
+      rc_all[predictor_names]
+    
+
+    # Independent test performance
+    test_pred <- predict(
+      xgb.result,
+      dtest
+    )
+    
+    # ---------------- Correlation ----------------
+    test_correlation <- cor(
+      y_test,
+      test_pred,
+      use = "complete.obs"
+    )
+    
+    # ---------------- R2 ----------------
+    test_r2 <- 1 -
+      sum((y_test - test_pred)^2) /
+      sum((y_test - mean(y_test))^2)
+    
+    # ---------------- RMSE ----------------
+    test_rmse <- sqrt(
+      mean((y_test - test_pred)^2)
+    )
+    
+    # ---------------- MAE ----------------
+    test_mae <- mean(
+      abs(y_test - test_pred)
+    )
+    
+    # ---------------- Collect performance ----------------
+    model_info <- data.frame(
+      run = t,
+      
+      cv_rmse = cv_rmse,
+      cv_rmse_sd = cv_rmse_sd,
+      
+      test_correlation = test_correlation,
+      test_r2 = test_r2,
+      test_rmse = test_rmse,
+      test_mae = test_mae,
+      
+      best_trees = best_trees
+    )
+    
+    model_perf <- rbind(
+      model_perf,
+      model_info
+    )
+    
+    
+    # Partial Dependence Plots
+    for (b in seq_along(predictor_names)) {
+      var_name <- predictor_names[b]
+      
+      # Use the same x-axis grid across runs
+      # based on the complete cleaned dataset
+      x_values <- dewdf[[var_name]]
+      x_values <- x_values[is.finite(x_values)]
+      
+      x_grid <- seq(
+        min(x_values),
+        max(x_values),
+        length.out = 50
+      )
+      
+      pdp_values <- numeric(length(x_grid))
+      
+      # Average predictions over training observations
+      for (j in seq_along(x_grid)) {
+        
+        newdata <- x_train
+        
+        newdata[, var_name] <- x_grid[j]
+        
+        pdp_values[j] <- mean(
+          predict(
+            xgb.result,
+            newdata
+          )
+        )
+      }
+      
+      if (t == 1) {
+        
+        pred1[[b]] <- data.frame(
+          n = x_grid
+        )
+        
+        p1[[b]] <- data.frame(
+          n = pdp_values
+        )
+        
+      } else {
+        
+        pred1[[b]] <- cbind(
+          pred1[[b]],
+          n = x_grid
+        )
+        
+        p1[[b]] <- cbind(
+          p1[[b]],
+          n = pdp_values
+        )
+      }
+    }
+    
+    cat(
+      "Test R2 =", round(test_r2, 3),
+      "RMSE =", round(test_rmse, 3),
+      "Best trees =", best_trees,
+      "\n"
+    )
+  }
+  
+  # Save variable importance
+  write.csv(
+    mycontri,
+    file.path(
+      mainDir1,
+      paste0(savename, "_XGB_contri.csv")
+    )
+  )
+  
+  # Output
+  myresult <- list(
+    mycontri = mycontri,
+    model_perf = model_perf,
+    pred1 = pred1,
+    p1 = p1,
+    mydf = dewdf
+  )
+  
+  return(myresult)
+}
+
+ET_result <- xgb_model(i=1, n_runs = 100,
+                       max_depth = 2, learning_rate = 0.005)
+E_result <- xgb_model(i=2, n_runs = 100,
+                      max_depth = 2, learning_rate = 0.005)
+T_result <- xgb_model(i=3, n_runs = 100,
+                      max_depth = 2, learning_rate = 0.005)
+
+# ################# importance ################
+
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(purrr)
+
+xgb_results_list <- list(
+  ET = ET_result,
+  Evap = E_result,
+  Trap = T_result
+)
+
+# function
+plot_xgb_importance <- function(results_list = xgb_results_list,
+                                impor_name = "impor_values.xlsx", 
+                               my_vars = c("ET", "Evap", "Trap"),
+                               my_cb_palette = c("#0072B2", "#009E73", "#E69F00")) {
+
+  
+  # Combine importance results from all categories
+  importance_summary <- imap_dfr(
+    results_list,
+    function(output_bundle, list_name) {
+
+      data.frame(
+        Variable = rownames(output_bundle$mycontri),
+        mean_importance = rowMeans(output_bundle$mycontri, na.rm = TRUE),
+        sd_importance = apply(output_bundle$mycontri, 1, sd, na.rm = TRUE),
+        Category = as.character(list_name),
+        n = ncol(output_bundle$mycontri)
+      )
+    }
+  )
+  
+  rownames(importance_summary) <- NULL
+  
+  # Order predictors by their overall mean importance
+  variable_order <- importance_summary %>%
+    group_by(Variable) %>%
+    summarise(
+      overall_mean = mean(
+        mean_importance,
+        na.rm = TRUE
+      ),
+      .groups = "drop"
+    ) %>%
+    arrange(desc(overall_mean)) %>%
+    pull(Variable)
+  
+  importance_summary <- importance_summary %>%
+    mutate(
+      Category = factor(
+        Category,
+        levels  = my_vars
+      ),
+      Variable = factor(
+        Variable,
+        levels = variable_order
+      )
+    ) 
+
+  
+  # performance
+  perf_summary <- imap_dfr(
+    results_list,
+    function(output_bundle, list_name) {
+      
+      data.frame(
+        mean_R2 = mean(output_bundle$model_perf$test_r2, na.rm = TRUE),
+        sd_R2 = sd(output_bundle$model_perf$test_r2, na.rm = TRUE),
+        Category = as.character(list_name)
+      )
+    }
+  )
+  
+  # ------------ output importance values --------------- 
+  importance_output <- importance_summary %>%
+    mutate(
+      # Combine mean and SD
+      importance = sprintf(
+        "%.01f ± %.01f",
+        mean_importance,
+        sd_importance
+      ),
+      
+      # Rename variables for output
+      Variable = recode(
+        Variable,
+        "Rn" = "ΔRn",
+        "Ta" = "ΔTa",
+        "VPD" = "ΔVPD",
+        "WS" = "ΔWS",
+        "SWC" = "ΔSWC",
+        "conti_dew_dur" = "Dew duration"
+      )
+    ) %>%
+    select(
+      Category,
+      Variable,
+      importance
+    ) %>%
+    
+    # Move Variable from rows to columns
+    pivot_wider(
+      names_from = Variable,
+      values_from = importance
+    ) %>%
+    # R2
+    left_join(
+      perf_summary %>%
+        mutate(
+          R2 = sprintf("%.2f ± %.2f", mean_R2, sd_R2)
+        ) %>%
+        select(Category, R2),
+      by = "Category"
+    )
+    
+  
+  library(openxlsx)
+  
+  write.xlsx(importance_output,
+             paste0("C:/3project/ET/ML/V5_XGB/plot/",
+                    impor_name),
+             rowNames = FALSE
+  )
+  
+  # ---------- Point and error-bar plot --------------
+  pd <- position_dodge(width = 0.45)
+  
+  importance_plot <- ggplot(importance_summary,
+    aes(
+      x = Variable,
+      y = mean_importance,
+      color = Category,
+      group = Category
+    )) +
+    geom_errorbar(
+      aes(
+        ymin = mean_importance - sd_importance,
+        ymax = mean_importance + sd_importance
+      ),
+      width = 0.3,
+      linewidth = 0.5,
+      position = pd
+    ) +
+    geom_point(size = 3, position = pd) +
+    scale_x_discrete(
+      labels = c(
+        "Rn" = "ΔRn",
+        "SWC" = "ΔSWC",
+        "Ta" = "ΔTa",
+        "VPD" = "ΔVPD",
+        "WS" = "ΔWS",
+        # "LAI" = "LAI",
+        "conti_dew_dur" = "Dew duration"
+      )
+    ) +
+    scale_color_manual(
+      values = my_cb_palette,
+      breaks = my_vars
+    ) +
+    labs(
+      x = "",
+      y = "Feature Importance (%)"
+    ) +
+    coord_flip()+
+    theme_bw(base_size = 14) +
+    theme(
+      panel.grid = element_blank(),
+      panel.border = element_rect(
+        color = "black",
+        fill = NA,
+        linewidth = 0.8
+      ),
+      axis.text.x = element_text(
+        color = "black",
+        hjust = 0.5,
+        vjust = 0.5
+      ),
+      axis.text.y = element_text(
+        color = "black"
+      ),
+      
+      legend.position = c(0.98, 0.98),
+      legend.justification = c(1, 1),
+      
+      legend.title = element_text(
+        face = "bold"
+      )
+    )
+  
+  return(importance_plot)
+}
+
+xgb_pp <- plot_xgb_importance(
+  xgb_results_list, 
+  impor_name = "impor_values.xlsx",
+  my_vars = c("Trap", "Evap", "ET"),
+  my_cb_palette = c("#E69F00", "#009E73", "#0072B2")
+)
+
+
+output_path <- "C:/3project/ET/ML/V5_XGB/plot"
+
+ggsave(
+  filename = file.path(output_path, "XGB_contri.pdf"),
+  plot = xgb_pp,
+  width = 3.5,
+  height = 4.5,
+  units = "in"
+)
+
+# ################# pdp ################
+
+library(pdp)
+library(dplyr)
+library(ggplot2)
+library(mgcv)
+
+plot_pdp_all <- function(results_list,
+                         my_vars,
+                         my_cb_palette) {
+  
+  pdp_summary <- imap_dfr(
+    results_list,
+    function(output_bundle, list_name) {
+      
+      x_mat <- as.matrix(
+        output_bundle$pred1$conti_dew_dur
+      )
+      
+      y_mat <- as.matrix(
+        output_bundle$p1$conti_dew_dur
+      )
+      
+      # Mean PDP
+      mean_x <- rowMeans(x_mat, na.rm = TRUE)
+      mean_y <- rowMeans(y_mat, na.rm = TRUE)
+      
+      # SD and SE across runs
+      sd_y <- apply(y_mat, 1, sd, na.rm = TRUE)
+      
+      n <- rowSums(!is.na(y_mat))
+      se_y <- sd_y / sqrt(n)
+      
+      # 95% CI
+      t_value <- qt(0.975, df = n - 1)
+      
+      data.frame(
+        conti_dew_dur = round(mean_x, 2),
+        mean_yhat = mean_y,
+        sd_yhat = sd_y,
+        se_yhat = se_y,
+        lower_95 = mean_y - t_value * se_y,
+        upper_95 = mean_y + t_value * se_y,
+        Category = as.character(list_name)
+      )
+    }
+  )
+  
+  pdp_summary <- pdp_summary %>%
+    group_by(Category) %>%
+    group_modify(~ {
+      
+      gam_mean <- gam(
+        mean_yhat ~ s(conti_dew_dur, k = 6),
+        data = .x,
+        method = "REML"
+      )
+      
+      gam_lower <- gam(
+        lower_95 ~ s(conti_dew_dur, k = 6),
+        data = .x,
+        method = "REML"
+      )
+      
+      gam_upper <- gam(
+        upper_95 ~ s(conti_dew_dur, k = 6),
+        data = .x,
+        method = "REML"
+      )
+      
+      .x %>%
+        mutate(
+          mean_smooth  = predict(gam_mean),
+          lower_smooth = predict(gam_lower),
+          upper_smooth = predict(gam_upper)
+        )
+      
+    }) %>%
+    ungroup()
+  
+  pdp_summary <- pdp_summary %>%
+    mutate(
+      Category = factor(
+        Category,
+        levels = my_vars
+      )
+    )
+  
+  # hist data
+  raw_data <- results_list[[1]]$mydf
+  
+  hist_data <- raw_data %>%
+    count(conti_dew_dur)
+  
+  # x, y range
+  x_min <- floor(
+    min(pdp_summary$conti_dew_dur, na.rm = TRUE))
+  
+  x_max <- ceiling(
+    max(pdp_summary$conti_dew_dur, na.rm = TRUE))
+  
+  x_breaks <- seq(x_min, x_max, by = 1)
+  y_max_raw <- max(pdp_summary$upper_smooth, na.rm = TRUE)
+  y_min_raw <- 0
+  
+  y_padding <- (y_max_raw - y_min_raw) * 0.1
+  
+  # y_min <- y_min_raw - y_padding
+  y_min <- y_min_raw
+  y_max <- y_max_raw + y_padding
+  
+  y_range <- y_max - y_min
+  
+  hist_max <- max(
+    hist_data$n,
+    na.rm = TRUE
+  )
+  
+  scale_factor <- y_range / hist_max
+  
+  hist_data <- hist_data %>%
+    mutate(
+      y_hist = y_min + n * scale_factor,
+      xmin   = conti_dew_dur - 0.22,
+      xmax   = conti_dew_dur + 0.22
+    )
+  
+  # ---------- plot --------------------
+  myplot <- ggplot() +
+    # Dew-duration frequency distribution
+    geom_rect(
+      data = hist_data,
+      aes(
+        xmin = xmin,
+        xmax = xmax,
+        ymin = y_min,
+        ymax = y_hist
+      ),
+      fill = "grey65",
+      alpha = 0.25
+    ) +
+    # 95% intervals
+    geom_ribbon(
+      data = pdp_summary,
+      aes(
+        x = conti_dew_dur,
+        ymin = lower_smooth,
+        ymax = upper_smooth,
+        fill = Category,
+        group = Category
+      ),
+      alpha = 0.15,
+      color = NA
+    ) +
+    
+    # Mean PDP curves
+    geom_line(
+      data = pdp_summary,
+      aes(
+        x = conti_dew_dur,
+        y = mean_smooth,
+        color = Category,
+        group = Category
+      ),
+      linewidth = 1.2
+    ) +
+    
+  # Colors
+    scale_color_manual(
+      values = my_cb_palette,
+      breaks = my_vars,
+      name = ""
+    ) +
+    
+    scale_fill_manual(
+      values = my_cb_palette,
+      breaks = my_vars,
+      name = ""
+    ) +
+    
+    # X axis
+    scale_x_continuous(
+      breaks = x_breaks
+    ) +
+    
+    # Left and right Y axes
+    scale_y_continuous(
+      name = expression("Water flux (mm d"^{-1}*")"
+      ),
+      
+      expand = expansion(
+        mult = c(0, 0.25)
+      ),
+      
+      sec.axis = sec_axis(
+        ~ (. - y_min) / scale_factor,
+        name = "Number of dew observations"
+      )
+    ) +
+    
+    coord_cartesian(
+      xlim = c(x_min, x_max),
+      ylim = c(y_min, y_max)
+    ) +
+    
+    labs(
+      x = "Dew Duration (hours)",
+      color = ""
+    ) +
+    
+    theme_bw(base_size = 14) +
+    
+    theme(
+      panel.grid.major = element_blank(),
+      panel.grid.minor = element_blank(),
+      
+      legend.position = c(0.5, 0.98),
+      legend.justification = c(0.5, 1),
+      legend.direction = "horizontal",
+      
+      legend.title = element_text(
+        face = "bold"
+      ),
+      
+      axis.text.y.left = element_text(color = "black"),
+      axis.text.y.right = element_text(color = "black"),
+      axis.text.x = element_text(color = "black"),
+      
+      panel.border = element_rect(
+        color = "black",
+        fill = NA,
+        linewidth = 0.8
+      )
+    )
+  
+  return(myplot)
+}
+
+pdp_all <- plot_pdp_all (xgb_results_list,
+                         my_vars = c("Trap", "Evap", "ET"),
+                         my_cb_palette = c("#E69F00", "#009E73", "#0072B2"))
+
+output_path <- ".../_XGB/plot"
+
+
+ggsave(
+  filename = file.path(output_path, "PDP_all.pdf"),
+  plot = pdp_all,
+  width = 5,
+  height = 4,
+  units = "in"
+)
